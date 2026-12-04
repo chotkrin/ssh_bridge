@@ -427,7 +427,8 @@ fn copy_exact(
     w.flush()
 }
 // Each file has an acknowledgement after atomic no-clobber publication.
-// A failed batch may have earlier completed files, but never publishes a partial file.
+// A failed batch may have earlier completed files. Android shared storage may
+// need a non-atomic exclusive copy if both hard links and no-replace rename fail.
 pub fn send_body<S: Read + Write>(
     s: &mut S,
     plan: &[Item],
@@ -447,6 +448,74 @@ pub fn send_body<S: Read + Write>(
     }
     check_reply(s)
 }
+// Android emulated shared storage normally rejects hard links. Prefer the
+// kernel's atomic no-replace rename; only fall back to an exclusive copy if
+// that operation is unsupported. The wire protocol is unchanged.
+#[cfg(all(target_os = "android", any(target_arch = "aarch64", target_arch = "arm", target_arch = "x86_64", target_arch = "x86")))]
+fn android_rename_noreplace(src: &Path, dest: &Path) -> Result<()> {
+    use std::ffi::CString;
+    use std::os::raw::{c_int, c_long, c_uint};
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        fn syscall(number: c_long, ...) -> c_long;
+    }
+    // Linux UAPI __NR_renameat2 for the four Android ABIs.
+    #[cfg(target_arch = "aarch64")]
+    const NR: c_long = 276;
+    #[cfg(target_arch = "arm")]
+    const NR: c_long = 382;
+    #[cfg(target_arch = "x86_64")]
+    const NR: c_long = 316;
+    #[cfg(target_arch = "x86")]
+    const NR: c_long = 353;
+    let src = CString::new(src.as_os_str().as_bytes()).map_err(|_| err("invalid source path"))?;
+    let dest = CString::new(dest.as_os_str().as_bytes()).map_err(|_| err("invalid destination path"))?;
+    let result = unsafe { syscall(NR, -100 as c_int, src.as_ptr(), -100 as c_int, dest.as_ptr(), 1 as c_uint) };
+    if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+#[cfg(any(target_os = "android", test))]
+fn exclusive_copy(src: &Path, dest: &Path) -> Result<()> {
+    let mut input = File::open(src)?;
+    let size = input.metadata()?.len();
+    // Never truncate an existing file, even if it appeared after preflight.
+    let mut output = OpenOptions::new().write(true).create_new(true).open(dest)?;
+    let result = (|| -> Result<()> {
+        if io::copy(&mut input, &mut output)? != size {
+            return Err(err("temporary file size changed"));
+        }
+        output.sync_all()
+    })();
+    drop(output);
+    if result.is_err() {
+        let _ = fs::remove_file(dest);
+    }
+    result
+}
+
+#[cfg(not(target_os = "android"))]
+fn publish_file(src: &Path, dest: &Path) -> Result<()> {
+    fs::hard_link(src, dest)
+}
+
+#[cfg(target_os = "android")]
+fn publish_file(src: &Path, dest: &Path) -> Result<()> {
+    match fs::hard_link(src, dest) {
+        Ok(()) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
+        Err(_) => (),
+    }
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm", target_arch = "x86_64", target_arch = "x86"))]
+    match android_rename_noreplace(src, dest) {
+        Ok(()) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
+        // If the filesystem rejects atomic publication, create_new still
+        // enforces no overwrite. A process kill may leave a partial copy.
+        Err(_) => (),
+    }
+    exclusive_copy(src, dest)
+}
+
 pub fn receive_body<S: Read + Write>(
     s: &mut S,
     root: &Path,
@@ -462,10 +531,9 @@ pub fn receive_body<S: Read + Write>(
         copy_exact(s, &mut f, e.size, &mut progress)?;
         f.sync_all()?;
         drop(f);
-        // Both paths are on the same filesystem. hard_link fails if dest exists.
-        // No fallback to an overwriting rename, even on filesystems without hard links.
-        if let Err(e) = fs::hard_link(&tmp.path, &dest) {
-            let msg = format!("cannot publish file without overwrite (hard links required): {e}");
+        // Both paths are on the same filesystem. Never overwrite an existing file.
+        if let Err(e) = publish_file(&tmp.path, &dest) {
+            let msg = format!("cannot publish file without overwrite: {e}");
             let _ = reply(s, Err(err(msg.clone())));
             return Err(err(msg));
         }
@@ -489,6 +557,19 @@ mod tests {
         ));
         fs::create_dir(&p).unwrap();
         p
+    }
+    #[test]
+    fn exclusive_copy_never_overwrites() {
+        let dir = scratch();
+        let src = dir.join("source");
+        let dest = dir.join("destination");
+        fs::write(&src, b"data").unwrap();
+        exclusive_copy(&src, &dest).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"data");
+        fs::write(&src, b"different").unwrap();
+        assert!(exclusive_copy(&src, &dest).is_err());
+        assert_eq!(fs::read(&dest).unwrap(), b"data");
+        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn invalid_names() {

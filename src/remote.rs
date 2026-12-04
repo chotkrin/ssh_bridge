@@ -203,7 +203,12 @@ mod linux {
         let mut files = Vec::new();
         for item in fs::read_dir(session_dir()?)? {
             let item = item?;
-            let m = fs::symlink_metadata(item.path())?;
+            let m = match fs::symlink_metadata(item.path()) {
+                Ok(m) => m,
+                // Another SSH session can disconnect during the scan.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
             if !m.is_file()
                 || m.file_type().is_symlink()
                 || m.uid() != unsafe { geteuid() }
@@ -216,7 +221,7 @@ mod linux {
         }
         files.sort_by(|a, b| b.0.cmp(&a.0));
         let mut out = Vec::new();
-        for (_, p) in files.into_iter().take(128) {
+        for (_, p) in files {
             if p.extension().and_then(|x| x.to_str()) != Some("session") {
                 continue;
             }
@@ -241,8 +246,7 @@ mod linux {
         }
         Ok(out)
     }
-    fn live() -> Result<Vec<Session>> {
-        let records = records()?;
+    fn probe(records: &[Session]) -> Vec<Session> {
         let mut out = Vec::new();
         // Ping registrations in bounded parallel groups. Never trust saved records without a live handshake.
         for group in records.chunks(16) {
@@ -262,37 +266,64 @@ mod linux {
                 }
             }
         }
-        Ok(out)
+        out
+    }
+    fn live() -> Result<Vec<Session>> {
+        Ok(probe(&records()?))
+    }
+    // Include clients of every session containing the pane (linked windows).
+    // An empty/unknown tty must not be discarded: it prevents auto-routing.
+    fn pane_client_ttys(pane: &str, panes: &str, clients: &str) -> Vec<String> {
+        let mut sessions = Vec::new();
+        for line in panes.lines() {
+            let Some((id, session)) = line.split_once('\t') else {
+                return Vec::new();
+            };
+            if id == pane {
+                if session.is_empty() {
+                    return Vec::new();
+                }
+                sessions.push(session);
+            }
+        }
+        let mut ttys = Vec::new();
+        for line in clients.lines() {
+            let Some((session, tty)) = line.split_once('\t') else {
+                return Vec::new();
+            };
+            if sessions.contains(&session) && !ttys.iter().any(|t| t == tty) {
+                ttys.push(tty.to_owned());
+            }
+        }
+        ttys
     }
     fn attached_ttys() -> Vec<String> {
-        if let Ok(pane) = env::var("TMUX_PANE") {
-            // SSH_TTY inside an old tmux pane may be stale. Query attached clients instead.
-            if let Ok(output) = Command::new("tmux")
-                .args(["display-message", "-p", "-t", &pane, "#{session_id}"])
-                .output()
-            {
-                if output.status.success() {
-                    let id = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-                    if !id.is_empty() {
-                        if let Ok(o) = Command::new("tmux")
-                            .args(["list-clients", "-t", &id, "-F", "#{client_tty}"])
-                            .output()
-                        {
-                            if o.status.success() {
-                                return String::from_utf8_lossy(&o.stdout)
-                                    .lines()
-                                    .map(str::to_owned)
-                                    .collect();
-                            }
-                        }
-                    }
+        if env::var_os("TMUX").is_some() || env::var_os("TMUX_PANE").is_some() {
+            let (Ok(tmux), Ok(pane)) = (env::var("TMUX"), env::var("TMUX_PANE")) else {
+                return Vec::new();
+            };
+            // TMUX = socket path, server pid, session index. Honor -L/-S servers.
+            let Some(socket) = tmux.rsplitn(3, ',').nth(2) else {
+                return Vec::new();
+            };
+            let query = |args: &[&str]| -> Option<String> {
+                let output = Command::new("tmux")
+                    .args(["-S", socket])
+                    .args(args)
+                    .output()
+                    .ok()?;
+                if !output.status.success() {
+                    return None;
                 }
-            }
-            return Vec::new();
-        }
-        // Do not fall back to SSH_TTY when TMUX is present but TMUX_PANE is absent.
-        if env::var_os("TMUX").is_some() {
-            return Vec::new();
+                String::from_utf8(output.stdout).ok()
+            };
+            let Some(panes) = query(&["list-panes", "-a", "-F", "#{pane_id}\t#{session_id}"]) else {
+                return Vec::new();
+            };
+            let Some(clients) = query(&["list-clients", "-F", "#{session_id}\t#{client_tty}"]) else {
+                return Vec::new();
+            };
+            return pane_client_ttys(&pane, &panes, &clients);
         }
         env::var("SSH_TTY").ok().into_iter().collect()
     }
@@ -307,30 +338,75 @@ mod linux {
             );
         }
     }
-    fn unique_match(live: &[Session], ttys: &[String]) -> Option<Session> {
-        if ttys.len() != 1 {
+    // Records are newest-first. Every attached tty must be accounted for,
+    // and all matching registrations must have the same authenticated client ID.
+    // Hostname/label and tmux activity time are NOT device identities.
+    fn auto_candidates<'a>(records: &'a [Session], ttys: &[String]) -> Option<Vec<&'a Session>> {
+        if ttys.is_empty() || ttys.iter().any(|tty| tty.is_empty()) {
             return None;
         }
-        let mut matching = live.iter().filter(|s| ttys.contains(&s.tty));
-        let first = matching.next()?;
-        if matching.next().is_none() {
-            Some(first.clone())
+        let matching: Vec<_> = records.iter().filter(|s| ttys.contains(&s.tty)).collect();
+        let first = matching.first()?;
+        if !matching.iter().all(|s| s.client == first.client)
+            || !ttys.iter().all(|tty| matching.iter().any(|s| &s.tty == tty))
+        {
+            return None;
+        }
+        Some(matching)
+    }
+    // Directly authenticate the real transfer stream. The peer cannot open a
+    // file dialog until we send the request body, so trying another socket of
+    // the SAME client after a failed handshake cannot duplicate a dialog.
+    fn connect_candidates(candidates: &[&Session], op: u8) -> Result<(Session, Interruptible)> {
+        let mut last = err("no matching session");
+        for s in candidates {
+            match transfer_stream(s, op) {
+                Ok(stream) => return Ok(((**s).clone(), stream)),
+                Err(e) => last = e,
+            }
+        }
+        Err(err(format!(
+            "Current PC bridge unavailable: {last}. Reconnect with bssh HOST."
+        )))
+    }
+    // A unique registered client ID is enough for the single-PC fallback.
+    // Never group different client IDs merely because their labels match.
+    fn single_client_candidates(records: &[Session]) -> Option<Vec<&Session>> {
+        let first = records.first()?;
+        if records.iter().all(|s| s.client == first.client) {
+            Some(records.iter().collect())
         } else {
             None
         }
     }
-    fn choose_session() -> Result<Session> {
-        let live = live()?;
+    fn choose_transfer(op: u8) -> Result<(Session, Interruptible)> {
+        let ttys = attached_ttys();
+        let records = records()?;
+        if let Some(candidates) = auto_candidates(&records, &ttys) {
+            // No PING, no unrelated sockets, no selection menu on the fast path.
+            return connect_candidates(&candidates, op);
+        }
+        // No TTY match, but only one registered PC: authenticate the actual
+        // transfer directly instead of probing and asking the user to pick it.
+        if let Some(candidates) = single_client_candidates(&records) {
+            return connect_candidates(&candidates, op);
+        }
+        // Multiple registered clients: probe attached candidates first.
+        let (attached, others): (Vec<_>, Vec<_>) =
+            records.into_iter().partition(|s| ttys.contains(&s.tty));
+        let mut live = probe(&attached);
+        // Unmatched/detached panes can fall back to a live PC. Only ask
+        // when more than one distinct client ID remains in the candidate set.
+        if live.is_empty() {
+            live = probe(&others);
+        }
         if live.is_empty() {
             return Err(err(
                 "No live bridge on this node. Connect with bssh HOST, then reattach tmux.",
             ));
         }
-        let ttys = attached_ttys();
-        // If more than one tmux client is attached, never infer which client typed the command,
-        // even if only one of the attached clients has a bridge.
-        if let Some(s) = unique_match(&live, &ttys) {
-            return Ok(s);
+        if let Some(candidates) = single_client_candidates(&live) {
+            return connect_candidates(&candidates, op);
         }
         if !io::stdin().is_terminal() {
             return Err(err(
@@ -347,12 +423,13 @@ mod linux {
             .trim()
             .parse::<usize>()
             .map_err(|_| err("cancelled or invalid client number"))?;
-        live.get(
+        let chosen = live.get(
             n.checked_sub(1)
                 .ok_or_else(|| err("invalid client number"))?,
         )
-        .cloned()
-        .ok_or_else(|| err("invalid client number"))
+        .ok_or_else(|| err("invalid client number"))?;
+        let stream = transfer_stream(chosen, op)?;
+        Ok((chosen.clone(), stream))
     }
     fn select_files() -> Result<Vec<PathBuf>> {
         if !io::stdin().is_terminal() {
@@ -552,11 +629,10 @@ mod linux {
             [a] if a == "-d" || a == "--dir" => true,
             _ => return Err(err("usage: upload [-d]")),
         };
-        let session = choose_session()?;
+        let (session, mut s) = choose_transfer(UPLOAD)?;
         unsafe {
             signal(2, on_sigint);
         }
-        let mut s = transfer_stream(&session, UPLOAD)?;
         let cwd = env::current_dir()?;
         write_str(&mut s, &cwd.to_string_lossy())?;
         write_u8(&mut s, if folders { 1 } else { 0 })?;
@@ -603,11 +679,10 @@ mod linux {
         let plan = make_plan(&paths)?;
         let entries = manifest(&plan);
         let total = validate_manifest(&entries)?;
-        let session = choose_session()?;
+        let (session, mut s) = choose_transfer(DOWNLOAD)?;
         unsafe {
             signal(2, on_sigint);
         }
-        let mut s = transfer_stream(&session, DOWNLOAD)?;
         write_str(&mut s, &env::current_dir()?.to_string_lossy())?;
         send_manifest(&mut s, &entries)?;
         eprintln!(
@@ -623,26 +698,81 @@ mod linux {
     #[cfg(test)]
     mod routing_tests {
         use super::*;
-        fn s(tty: &str) -> Session {
+        fn s(tty: &str, client: &str) -> Session {
             Session {
                 sid: String::from("0"),
-                client: String::from("0"),
+                client: client.into(),
                 tty: tty.into(),
-                label: "PC".into(),
+                label: "same-PC-name".into(),
+            }
+        }
+        fn ttys(values: &[&str]) -> Vec<String> {
+            values.iter().map(|v| (*v).to_owned()).collect()
+        }
+        #[test]
+        fn unique_tty_ignores_unrelated_pc() {
+            let sessions = vec![s("/dev/pts/1", "A"), s("/dev/pts/2", "B")];
+            let selected = auto_candidates(&sessions, &ttys(&["/dev/pts/2"])).unwrap();
+            assert_eq!(selected.len(), 1);
+            assert_eq!(selected[0].client, "B");
+        }
+        #[test]
+        fn same_client_multiple_ttys_preserves_newest_first() {
+            let sessions = vec![s("/dev/pts/2", "A"), s("/dev/pts/1", "A"), s("/dev/pts/3", "B")];
+            let selected = auto_candidates(&sessions, &ttys(&["/dev/pts/1", "/dev/pts/2"])).unwrap();
+            assert_eq!(selected.len(), 2);
+            assert_eq!(selected[0].tty, "/dev/pts/2");
+        }
+        #[test]
+        fn same_tty_same_client_can_retry() {
+            let sessions = vec![s("/dev/pts/1", "A"), s("/dev/pts/1", "A")];
+            assert_eq!(auto_candidates(&sessions, &ttys(&["/dev/pts/1"])).unwrap().len(), 2);
+        }
+        #[test]
+        fn different_clients_never_auto_route_even_with_same_label() {
+            let sessions = vec![s("/dev/pts/1", "A"), s("/dev/pts/2", "B")];
+            assert!(auto_candidates(&sessions, &ttys(&["/dev/pts/1", "/dev/pts/2"])).is_none());
+            let sessions = vec![s("/dev/pts/1", "A"), s("/dev/pts/1", "B")];
+            assert!(auto_candidates(&sessions, &ttys(&["/dev/pts/1"])).is_none());
+        }
+        #[test]
+        fn single_pc_fallback_without_tty_match() {
+            let sessions = vec![s("/dev/pts/5", "A")];
+            assert!(auto_candidates(&sessions, &[]).is_none());
+            let selected = single_client_candidates(&sessions).unwrap();
+            assert_eq!(selected.len(), 1);
+            assert_eq!(selected[0].tty, "/dev/pts/5");
+        }
+        #[test]
+        fn fallback_groups_same_client_but_not_same_label() {
+            let same = vec![s("/dev/pts/5", "A"), s("/dev/pts/6", "A")];
+            assert_eq!(single_client_candidates(&same).unwrap().len(), 2);
+            let different = vec![s("/dev/pts/5", "A"), s("/dev/pts/6", "B")];
+            assert!(single_client_candidates(&different).is_none());
+            assert!(single_client_candidates(&[]).is_none());
+        }
+        #[test]
+        fn unknown_or_detached_tty_has_no_exact_match() {
+            let sessions = vec![s("/dev/pts/1", "A")];
+            for unknown in [vec![], ttys(&["/dev/pts/9"]), ttys(&["/dev/pts/1", "/dev/pts/9"]), ttys(&["/dev/pts/1", ""])] {
+                assert!(auto_candidates(&sessions, &unknown).is_none());
             }
         }
         #[test]
-        fn selects_only_unique_attached_tty() {
-            let sessions = vec![s("/dev/pts/1"), s("/dev/pts/2")];
-            assert_eq!(
-                unique_match(&sessions, &["/dev/pts/2".into()]).unwrap().tty,
-                "/dev/pts/2"
-            );
-            assert!(unique_match(&sessions, &["/dev/pts/9".into()]).is_none());
-            assert!(unique_match(&sessions, &["/dev/pts/1".into(), "/dev/pts/2".into()]).is_none());
-            assert!(
-                unique_match(&[s("/dev/pts/1"), s("/dev/pts/1")], &["/dev/pts/1".into()]).is_none()
-            );
+        fn linked_pane_includes_all_attached_sessions_and_deduplicates_ttys() {
+            let panes = "%1\t$1\n%1\t$2\n%2\t$3\n";
+            let clients = "$1\t/dev/pts/1\n$2\t/dev/pts/2\n$2\t/dev/pts/2\n$3\t/dev/pts/3\n";
+            assert_eq!(pane_client_ttys("%1", panes, clients), ttys(&["/dev/pts/1", "/dev/pts/2"]));
+            assert!(pane_client_ttys("%9", panes, clients).is_empty());
+            assert!(pane_client_ttys("%1", panes, "malformed").is_empty());
+            assert!(pane_client_ttys("%1", "malformed", clients).is_empty());
+        }
+        #[test]
+        fn control_client_without_tty_blocks_auto_route() {
+            let clients = "$1\t/dev/pts/1\n$1\t\n";
+            let attached = pane_client_ttys("%1", "%1\t$1\n", clients);
+            assert_eq!(attached, ttys(&["/dev/pts/1", ""]));
+            assert!(auto_candidates(&[s("/dev/pts/1", "A")], &attached).is_none());
         }
     }
     pub fn run() -> Result<i32> {

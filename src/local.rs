@@ -2,12 +2,15 @@
 mod common;
 #[cfg(windows)]
 mod dialog;
-#[cfg(not(windows))]
+#[cfg(target_os = "android")]
+#[path = "dialog_android.rs"]
+mod dialog;
+#[cfg(not(any(windows, target_os = "android")))]
 mod dialog {
     use crate::common::{err, Result};
     use std::path::PathBuf;
     pub fn pick(_: &str, _: bool, _: bool) -> Result<Vec<PathBuf>> {
-        Err(err("native picker is only implemented on Windows"))
+        Err(err("native picker is implemented on Windows and Android"))
     }
 }
 use common::*;
@@ -196,6 +199,15 @@ tmp=$(mktemp -d "$app/build.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT HUP INT TERM
 "#,
     );
+    // A new Android client can register against an already installed helper.
+    // Do not rebuild or replace the shared remote binary just to add a phone.
+    let reuse = cfg!(target_os = "android") && binary.is_none();
+    if reuse {
+        script.push_str(r#"if [ -x "$app/bridge" ] && [ "$("$app/bridge" --version 2>/dev/null)" = "bridge 0.1.0" ]; then
+    echo 'Reusing installed bridge' >&2
+else
+"#);
+    }
     if let Some(p) = binary {
         let m = fs::metadata(p)?;
         if m.len() > 40 * 1024 * 1024 {
@@ -238,6 +250,9 @@ fi
 chmod 700 "$tmp/bridge"
 mv -f "$tmp/bridge" "$app/bridge"
 "#);
+    if reuse {
+        script.push_str("fi\n");
+    }
     // Secrets are sent only in SSH stdin, never in process arguments or output.
     script.push_str(&format!("printf '%s\\n' '{token}' > \"$tmp/token\"\nchmod 600 \"$tmp/token\"\nmv -f \"$tmp/token\" \"$state/clients/{client}\"\n"));
     script.push_str(r#"for n in bridge upload download btrz btsz; do
@@ -249,7 +264,7 @@ done
 printf 'BSSH_SOCKET_DIR=%s\n' "$state/s"
 "#);
     eprintln!(
-        "[bssh] First-time setup on {host}; this SSH login builds/installs the remote helper."
+        "[bssh] First-time setup on {host}; this SSH login registers the client and prepares the remote helper."
     );
     let mut c = ssh();
     ssh_options(&mut c);
@@ -482,6 +497,19 @@ fn connect(h: Host) -> Result<i32> {
     let l = TcpListener::bind("127.0.0.1:0")?;
     let port = l.local_addr()?.port();
     l.set_nonblocking(true)?;
+    #[cfg(target_os = "android")]
+    let computer = env::var("BSSH_CLIENT_LABEL").unwrap_or_else(|_| {
+        Command::new("/system/bin/getprop")
+            .arg("ro.product.model")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Android".into())
+    });
+    #[cfg(not(target_os = "android"))]
     let computer = env::var("COMPUTERNAME").unwrap_or_else(|_| "client".into());
     let label: String = computer
         .chars()
