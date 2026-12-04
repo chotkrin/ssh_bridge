@@ -9,6 +9,7 @@ cargo +stable-x86_64-pc-windows-gnu test --locked --all-targets
 cargo +stable-x86_64-pc-windows-gnu build --locked --release --bin bssh
 .\target\release\bssh.exe --version
 .\target\release\bssh.exe cpusv06
+cargo install --path . --bin bssh --locked --force
 ```
 
 ```powershell
@@ -34,13 +35,14 @@ remote install `~/.local/share/bssh/bridge`
 ```bash
 cargo build --locked --release --bin bridge
 rustup target add x86_64-unknown-linux-musl
+$env:CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER = "rust-lld"
 cargo build --locked --release --target x86_64-unknown-linux-musl --bin bridge
 ```
 
 then
 
 ```powershell
-bssh setup cpusv06 --binary C:\Downloads\bridge
+bssh setup cpusv06 --binary .\target\x86_64-unknown-linux-musl\release\bridge
 bssh cpusv06
 ```
 
