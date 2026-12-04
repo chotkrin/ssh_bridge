@@ -54,3 +54,14 @@ Windows: Rio -> bssh.exe -> ssh.exe (inherited terminal handles)
                         |  encrypted RemoteForward channel <-> private remote Unix socket
                         +-- 127.0.0.1 ephemeral TCP listener / Rust file dialog
 ```
+
+## Android
+
+```bash
+pkg install rust openssh git termux-api jq coreutils
+
+termux-setup-storage
+
+cargo install --git https://github.com/chotkrin/ssh_bridge.git \
+    --bin bssh --locked --force --root "$PREFIX"
+```
