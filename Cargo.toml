@@ -1,0 +1,18 @@
+[package]
+name = "rust-ssh-bridge"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+publish = false
+
+[[bin]]
+name = "bssh"
+path = "src/local.rs"
+
+[[bin]]
+name = "bridge"
+path = "src/remote.rs"
+
+[profile.release]
+strip = true
+lto = "thin"
